@@ -1,11 +1,12 @@
 import os
+import json
 import shutil
 from pathlib import Path
 from typing import List, Optional, Any, Dict
 from fastapi import FastAPI, UploadFile, File, HTTPException, Form
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
 from ingestion import PDFParser, TextChunker, parse_document
@@ -275,6 +276,24 @@ async def submit_feedback(
     }
 
 
+def _resolve_provider_api_key(
+    provider: str,
+    x_gemini_api_key: Optional[str],
+    x_cohere_api_key: Optional[str],
+    x_groq_api_key: Optional[str],
+    x_openrouter_api_key: Optional[str]
+) -> Optional[str]:
+    if provider == "gemini" and x_gemini_api_key:
+        return x_gemini_api_key
+    if provider == "cohere" and x_cohere_api_key:
+        return x_cohere_api_key
+    if provider == "groq" and x_groq_api_key:
+        return x_groq_api_key
+    if provider == "openrouter" and x_openrouter_api_key:
+        return x_openrouter_api_key
+    return None
+
+
 @app.post("/api/chat")
 async def chat(
     request: ChatRequest,
@@ -291,16 +310,9 @@ async def chat(
         raise HTTPException(status_code=400, detail="Question or attachments cannot be empty.")
 
     provider = (request.provider or config.DEFAULT_LLM_PROVIDER).lower()
-    custom_api_key = None
-
-    if provider == "gemini" and x_gemini_api_key:
-        custom_api_key = x_gemini_api_key
-    elif provider == "cohere" and x_cohere_api_key:
-        custom_api_key = x_cohere_api_key
-    elif provider == "groq" and x_groq_api_key:
-        custom_api_key = x_groq_api_key
-    elif provider == "openrouter" and x_openrouter_api_key:
-        custom_api_key = x_openrouter_api_key
+    custom_api_key = _resolve_provider_api_key(
+        provider, x_gemini_api_key, x_cohere_api_key, x_groq_api_key, x_openrouter_api_key
+    )
 
     try:
         user_email = auth_data.get("user", "Anonymous Technician")
@@ -319,6 +331,56 @@ async def chat(
         return result
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/chat/stream")
+async def chat_stream(
+    request: ChatRequest,
+    auth_data: dict = Depends(check_access_authorization),
+    x_gemini_api_key: Optional[str] = Header(None, alias="X-Gemini-Api-Key"),
+    x_cohere_api_key: Optional[str] = Header(None, alias="X-Cohere-Api-Key"),
+    x_groq_api_key: Optional[str] = Header(None, alias="X-Groq-Api-Key"),
+    x_openrouter_api_key: Optional[str] = Header(None, alias="X-Openrouter-Api-Key"),
+    x_tavily_api_key: Optional[str] = Header(None, alias="X-Tavily-Api-Key")
+):
+    """Processes technician question through RAG pipeline and streams SSE events in real time."""
+    if not request.question.strip() and not request.images and not request.attachments:
+        raise HTTPException(status_code=400, detail="Question or attachments cannot be empty.")
+
+    provider = (request.provider or config.DEFAULT_LLM_PROVIDER).lower()
+    custom_api_key = _resolve_provider_api_key(
+        provider, x_gemini_api_key, x_cohere_api_key, x_groq_api_key, x_openrouter_api_key
+    )
+    user_email = auth_data.get("user", "Anonymous Technician")
+    question_text = request.question or "Analyze attached image/document for POS troubleshooting."
+
+    def event_generator():
+        try:
+            for event in rag_engine.query_stream(
+                question=question_text,
+                provider_name=request.provider,
+                top_k=request.top_k,
+                category=request.category,
+                api_key=custom_api_key,
+                images=request.images,
+                attachments=request.attachments,
+                history=request.history,
+                tavily_api_key=x_tavily_api_key,
+                user_email=user_email
+            ):
+                yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+        except Exception as e:
+            yield f"data: {json.dumps({'type': 'error', 'detail': str(e)}, ensure_ascii=False)}\n\n"
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no"
+        }
+    )
 
 
 @app.post("/api/ingest")

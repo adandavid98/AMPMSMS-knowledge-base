@@ -1327,6 +1327,61 @@ body {
   display: none;
 }
 
+/* Streaming Status & Adaptive Typewriter Cursor */
+.stream-status-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.85rem;
+  color: var(--text-muted);
+  margin-bottom: 0.35rem;
+  animation: fadeIn 0.2s ease-out;
+}
+
+.stream-status-line.hidden {
+  display: none;
+}
+
+.stream-status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent-cyan);
+  box-shadow: 0 0 8px rgba(6, 182, 212, 0.7);
+  animation: statusPulse 1.2s ease-in-out infinite;
+  flex-shrink: 0;
+}
+
+@keyframes statusPulse {
+  0%, 100% {
+    opacity: 0.45;
+    transform: scale(0.85);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.15);
+  }
+}
+
+.typewriter-cursor {
+  display: inline-block;
+  width: 2px;
+  height: 1.05em;
+  background-color: var(--accent-cyan);
+  vertical-align: text-bottom;
+  margin-left: 2px;
+  animation: cursorBlink 0.8s steps(2, start) infinite;
+}
+
+@keyframes cursorBlink {
+  0%, 49% {
+    opacity: 1;
+  }
+  50%, 100% {
+    opacity: 0;
+  }
+}
+
 /* Clean Print / Save as PDF Stylesheet */
 @media print {
   body {
@@ -1343,7 +1398,9 @@ body {
   .new-chat-btn,
   .status-badge,
   .auth-overlay,
-  .global-toast {
+  .global-toast,
+  .stream-status-line,
+  .typewriter-cursor {
     display: none !important;
   }
 

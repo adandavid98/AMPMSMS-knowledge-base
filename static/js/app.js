@@ -437,11 +437,17 @@ document.addEventListener('DOMContentLoaded', () => {
     let currentSubmittedPrompt = '';
     let currentTypingIndicatorId = null;
     let currentUserMsgId = null;
+    let currentTypewriter = null;
+    let currentStreamingMsgId = null;
     let isUserCancelledQuery = false;
 
     if (cancelBtn) {
         cancelBtn.addEventListener('click', () => {
             isUserCancelledQuery = true;
+            if (currentTypewriter) {
+                currentTypewriter.stop();
+                currentTypewriter = null;
+            }
             if (currentChatAbortController) {
                 currentChatAbortController.abort();
                 currentChatAbortController = null;
@@ -450,6 +456,12 @@ document.addEventListener('DOMContentLoaded', () => {
             if (currentTypingIndicatorId) {
                 removeTypingIndicator(currentTypingIndicatorId);
                 currentTypingIndicatorId = null;
+            }
+
+            if (currentStreamingMsgId) {
+                const streamRow = document.getElementById(currentStreamingMsgId);
+                if (streamRow) streamRow.remove();
+                currentStreamingMsgId = null;
             }
 
             if (currentUserMsgId) {
@@ -485,6 +497,11 @@ document.addEventListener('DOMContentLoaded', () => {
         if (window.location.hash && window.location.hash.includes('#share=')) {
             history.replaceState(null, '', window.location.pathname);
         }
+        if (currentTypewriter) {
+            currentTypewriter.stop();
+            currentTypewriter = null;
+        }
+        currentStreamingMsgId = null;
         if (currentChatAbortController) {
             currentChatAbortController.abort();
             currentChatAbortController = null;
@@ -575,9 +592,9 @@ document.addEventListener('DOMContentLoaded', () => {
         attachedTextFiles = [];
         renderAttachmentPreviews();
 
-        // Render typing indicator
-        const typingId = appendTypingIndicator();
-        currentTypingIndicatorId = typingId;
+        // Create live streaming assistant bubble
+        const streamUI = createStreamingMessage();
+        currentStreamingMsgId = streamUI.msgId;
 
         // Build Headers
         let headers = { 'Content-Type': 'application/json' };
@@ -595,8 +612,115 @@ document.addEventListener('DOMContentLoaded', () => {
         if (savedOpenrouter) headers['X-Openrouter-Api-Key'] = savedOpenrouter;
         if (savedTavily) headers['X-Tavily-Api-Key'] = savedTavily;
 
+        let receivedCitations = [];
+        let receivedProvider = providerSelect ? providerSelect.value : 'gemini';
+        let receivedWebFallback = false;
+        let receivedTraceId = null;
+        let hasReceivedChunk = false;
+        let streamErrorMsg = null;
+
+        let resolveTypewriter;
+        const typewriterDone = new Promise((resolve) => {
+            resolveTypewriter = resolve;
+        });
+
+        const typewriter = new AdaptiveTypewriter(
+            (currentText) => {
+                const nearBottom = (messagesContainer.scrollHeight - messagesContainer.scrollTop - messagesContainer.clientHeight) < 120;
+                streamUI.contentEl.innerHTML = formatMarkdown(currentText) + '<span class="typewriter-cursor"></span>';
+                if (nearBottom) {
+                    messagesContainer.scrollTop = messagesContainer.scrollHeight;
+                }
+            },
+            (finalText) => {
+                const nearBottom = (messagesContainer.scrollHeight - messagesContainer.scrollTop - messagesContainer.clientHeight) < 120;
+                streamUI.contentEl.innerHTML = formatMarkdown(finalText);
+                if (!streamErrorMsg && finalText) {
+                    conversationHistory.push({ role: 'user', content: question });
+                    conversationHistory.push({ role: 'assistant', content: finalText });
+                    if (conversationHistory.length > 12) {
+                        conversationHistory = conversationHistory.slice(conversationHistory.length - 12);
+                    }
+                    attachAssistantFooter(
+                        streamUI.bubble,
+                        streamUI.msgId,
+                        finalText,
+                        receivedCitations,
+                        receivedProvider,
+                        receivedWebFallback,
+                        receivedTraceId
+                    );
+                }
+                if (nearBottom) {
+                    messagesContainer.scrollTop = messagesContainer.scrollHeight;
+                }
+                resolveTypewriter();
+            },
+            () => {
+                resolveTypewriter();
+            }
+        );
+
+        currentTypewriter = typewriter;
+        typewriter.start();
+
+        const processSseLine = (rawLine) => {
+            const trimmed = rawLine.trim();
+            if (!trimmed.startsWith('data:')) return;
+            const jsonStr = trimmed.slice(5).trim();
+            if (!jsonStr) return;
+
+            let data;
+            try {
+                data = JSON.parse(jsonStr);
+            } catch (parseErr) {
+                return;
+            }
+
+            if (data.type === 'status') {
+                const statusTextEl = streamUI.statusEl.querySelector('.stream-status-text');
+                if (statusTextEl && data.label) {
+                    statusTextEl.textContent = data.label;
+                }
+            } else if (data.type === 'meta') {
+                receivedCitations = data.citations || [];
+                receivedProvider = data.provider_used || receivedProvider;
+                receivedWebFallback = !!data.is_web_fallback;
+                receivedTraceId = data.trace_id || null;
+                if (receivedWebFallback) {
+                    streamUI.bubble.classList.add('web-fallback-bubble');
+                    streamUI.bannerEl.innerHTML = `
+                        <div style="background: #FFF3CD; color: #856404; padding: 0.5rem; border-radius: 4px; margin-bottom: 0.8rem; border-left: 4px solid #FFEEBA; font-size: 0.9em;">
+                            <strong>🌐 Answer from Web Search — Not verified company documentation.</strong>
+                        </div>
+                    `;
+                    streamUI.bannerEl.classList.remove('hidden');
+                }
+            } else if (data.type === 'chunk') {
+                if (!hasReceivedChunk) {
+                    hasReceivedChunk = true;
+                    streamUI.statusEl.classList.add('hidden');
+                }
+                if (data.text) {
+                    typewriter.appendChunk(data.text);
+                }
+            } else if (data.type === 'error') {
+                streamErrorMsg = data.detail || 'Failed to process request.';
+                streamUI.statusEl.classList.add('hidden');
+                typewriter.stop();
+                streamUI.contentEl.innerHTML = formatMarkdown(`⚠️ **Error**: ${streamErrorMsg}`);
+            } else if (data.type === 'done') {
+                if (data.citations) receivedCitations = data.citations;
+                if (data.provider_used) receivedProvider = data.provider_used;
+                if (typeof data.is_web_fallback === 'boolean') receivedWebFallback = data.is_web_fallback;
+                if (data.trace_id) receivedTraceId = data.trace_id;
+                streamUI.statusEl.classList.add('hidden');
+                typewriter.markFinished();
+            }
+        };
+
         try {
-            const response = await fetch('/api/chat', {
+            const response = await fetch('/api/chat/stream', {
                 method: 'POST',
                 headers: headers,
                 signal: currentChatAbortController.signal,
@@ -611,28 +735,19 @@ document.addEventListener('DOMContentLoaded', () => {
                 })
             });
 
-            removeTypingIndicator(typingId);
-            currentTypingIndicatorId = null;
-
             if (response.status === 401) {
+                typewriter.stop();
+                const streamRow = document.getElementById(streamUI.msgId);
+                if (streamRow) streamRow.remove();
                 appendMessage('assistant', '🔒 **Authentication Required**: Session expired or unauthorized. Please log in.');
                 showAuthOverlay();
                 return;
             }
 
-            if (response.ok) {
-                const data = await response.json();
-                appendMessage('assistant', data.answer, data.citations, data.provider_used, data.is_web_fallback);
-                
-                // Add to history
-                conversationHistory.push({ role: 'user', content: question });
-                conversationHistory.push({ role: 'assistant', content: data.answer });
-                
-                // Keep only last 6 turns (12 messages)
-                if (conversationHistory.length > 12) {
-                    conversationHistory = conversationHistory.slice(conversationHistory.length - 12);
-                }
-            } else {
+            if (!response.ok) {
+                typewriter.stop();
+                const streamRow = document.getElementById(streamUI.msgId);
+                if (streamRow) streamRow.remove();
                 let errDetail = '';
                 try {
                     const err = await response.json();
@@ -640,22 +755,60 @@ document.addEventListener('DOMContentLoaded', () => {
                 } catch (jsonErr) {
                     try {
                         const rawText = await response.text();
-                        // Strip raw HTML tags if Vercel returned an error page
                         errDetail = rawText.replace(/<[^>]*>?/gm, ' ').replace(/\s+/g, ' ').trim().slice(0, 300);
                     } catch (txtErr) {
                         errDetail = response.statusText || 'Server error';
                     }
                 }
                 appendMessage('assistant', `⚠️ **Error (${response.status})**: ${errDetail || 'Failed to process request.'}`);
+                return;
+            }
+
+            const reader = response.body.getReader();
+            const decoder = new TextDecoder();
+            let sseBuffer = '';
+
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+
+                sseBuffer += decoder.decode(value, { stream: true });
+                const lines = sseBuffer.split('\n');
+                sseBuffer = lines.pop() || '';
+
+                for (const line of lines) {
+                    processSseLine(line);
+                }
+            }
+
+            if (sseBuffer.trim()) {
+                processSseLine(sseBuffer);
+            }
+
+            if (!streamErrorMsg) {
+                streamUI.statusEl.classList.add('hidden');
+                typewriter.markFinished();
+                await typewriterDone;
             }
         } catch (error) {
+            typewriter.stop();
             if (error.name === 'AbortError') {
                 return;
             }
             updateSystemStatusBadge(false, 'System Offline');
-            removeTypingIndicator(typingId);
-            appendMessage('assistant', `⚠️ **Network Error**: Could not connect to API server (${error.message}).`);
+            const streamRow = document.getElementById(streamUI.msgId);
+            if (streamRow && !hasReceivedChunk) {
+                streamRow.remove();
+                appendMessage('assistant', `⚠️ **Network Error**: Could not connect to API server (${error.message}).`);
+            } else if (streamRow) {
+                streamUI.statusEl.classList.add('hidden');
+                streamUI.contentEl.innerHTML += formatMarkdown(`\n\n⚠️ **Network Interrupted**: ${error.message}`);
+            }
         } finally {
+            if (currentTypewriter) {
+                currentTypewriter.stop();
+                currentTypewriter = null;
+            }
             if (cancelBtn) cancelBtn.classList.add('hidden');
             if (sendBtn) {
                 sendBtn.disabled = false;
@@ -666,6 +819,7 @@ document.addEventListener('DOMContentLoaded', () => {
             }
             currentChatAbortController = null;
             currentTypingIndicatorId = null;
+            currentStreamingMsgId = null;
             currentUserMsgId = null;
         }
     }
@@ -1038,36 +1192,113 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
 
-    function appendMessage(sender, text, citations = [], providerUsed = '', isWebFallback = false) {
+    class AdaptiveTypewriter {
+        constructor(onTick, onComplete, onStop) {
+            this.fullTargetText = '';
+            this.displayedText = '';
+            this.isStreamFinished = false;
+            this.isStopped = false;
+            this.onTick = onTick;
+            this.onComplete = onComplete;
+            this.onStop = onStop;
+            this.timer = null;
+        }
+
+        start() {
+            const tick = () => {
+                if (this.isStopped) return;
+
+                const targetLen = this.fullTargetText.length;
+                const currentLen = this.displayedText.length;
+
+                if (currentLen < targetLen) {
+                    const remaining = targetLen - currentLen;
+                    let step = 1;
+                    if (remaining > 250) {
+                        step = 10;
+                    } else if (remaining > 120) {
+                        step = 6;
+                    } else if (remaining > 60) {
+                        step = 4;
+                    } else if (remaining > 20) {
+                        step = 2;
+                    }
+
+                    this.displayedText += this.fullTargetText.substring(currentLen, currentLen + step);
+                    if (this.onTick) this.onTick(this.displayedText);
+                }
+
+                if (!this.isStreamFinished || this.displayedText.length < this.fullTargetText.length) {
+                    this.timer = setTimeout(tick, 18);
+                } else {
+                    if (this.onComplete) this.onComplete(this.displayedText);
+                }
+            };
+
+            tick();
+        }
+
+        appendChunk(chunkText) {
+            if (!this.isStopped && chunkText) {
+                this.fullTargetText += chunkText;
+            }
+        }
+
+        markFinished() {
+            this.isStreamFinished = true;
+        }
+
+        stop() {
+            this.isStopped = true;
+            if (this.timer) {
+                clearTimeout(this.timer);
+                this.timer = null;
+            }
+            if (this.onStop) this.onStop();
+        }
+    }
+
+    function createStreamingMessage() {
         const msgId = 'msg-' + Date.now();
         const row = document.createElement('div');
-        row.className = `message-row ${sender}`;
+        row.className = 'message-row assistant';
         row.id = msgId;
 
         const avatar = document.createElement('div');
         avatar.className = 'message-avatar';
-        avatar.textContent = sender === 'user' ? 'TECH' : 'AI';
+        avatar.textContent = 'AI';
 
         const bubble = document.createElement('div');
         bubble.className = 'message-bubble';
-        if (isWebFallback) {
-            bubble.classList.add('web-fallback-bubble');
-        }
-        
-        let htmlContent = '';
-        
-        if (isWebFallback) {
-            htmlContent += `
-                <div style="background: #FFF3CD; color: #856404; padding: 0.5rem; border-radius: 4px; margin-bottom: 0.8rem; border-left: 4px solid #FFEEBA; font-size: 0.9em;">
-                    <strong>🌐 Answer from Web Search — Not verified company documentation.</strong>
-                </div>
-            `;
-        }
-        
-        htmlContent += formatMarkdown(text);
+
+        const statusEl = document.createElement('div');
+        statusEl.className = 'stream-status-line';
+        statusEl.innerHTML = `<span class="stream-status-dot"></span><span class="stream-status-text">Analyzing query...</span>`;
+
+        const bannerEl = document.createElement('div');
+        bannerEl.className = 'hidden';
+
+        const contentEl = document.createElement('div');
+        contentEl.className = 'stream-message-content';
+
+        bubble.appendChild(statusEl);
+        bubble.appendChild(bannerEl);
+        bubble.appendChild(contentEl);
+
+        row.appendChild(avatar);
+        row.appendChild(bubble);
+
+        messagesContainer.appendChild(row);
+        messagesContainer.scrollTop = messagesContainer.scrollHeight;
+
+        return { msgId, row, bubble, statusEl, bannerEl, contentEl };
+    }
+
+    function attachAssistantFooter(bubble, msgId, text, citations = [], providerUsed = '', isWebFallback = false, traceId = null) {
+        let footerHtml = '';
 
         if (citations && citations.length > 0) {
-            htmlContent += `
+            footerHtml += `
                 <div class="citations-box">
                     <div class="citations-title">Sources & References (${providerUsed})</div>
                     <div class="citation-chips">
@@ -1094,8 +1325,8 @@ document.addEventListener('DOMContentLoaded', () => {
             `;
         }
 
-        if (sender === 'assistant' && text && !text.includes('📄 *Uploading') && !text.includes('🔒 **Authentication Required')) {
-            htmlContent += `
+        if (text && !text.includes('📄 *Uploading') && !text.includes('🔒 **Authentication Required')) {
+            footerHtml += `
                 <div class="feedback-toolbar" id="fb-${msgId}">
                     <button type="button" class="msg-action-btn copy-msg-btn" title="Copy response text" aria-label="Copy response">
                         <svg class="copy-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -1135,138 +1366,170 @@ document.addEventListener('DOMContentLoaded', () => {
             `;
         }
 
+        if (!footerHtml) return;
+        bubble.insertAdjacentHTML('beforeend', footerHtml);
+
+        const copyBtn = bubble.querySelector('.copy-msg-btn');
+        if (copyBtn) {
+            copyBtn.addEventListener('click', async () => {
+                const cleanText = cleanTextForClipboard(text);
+                const ok = await copyToClipboard(cleanText);
+                if (ok) {
+                    copyBtn.classList.add('copied');
+                    copyBtn.innerHTML = `
+                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#10B981" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+                            <polyline points="20 6 9 17 4 12"></polyline>
+                        </svg>
+                    `;
+                    showToast('✓ Response copied to clipboard!');
+                    setTimeout(() => {
+                        copyBtn.classList.remove('copied');
+                        copyBtn.innerHTML = `
+                            <svg class="copy-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+                                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+                            </svg>
+                        `;
+                    }, 2000);
+                }
+            });
+        }
+
+        const dotsBtn = bubble.querySelector('.dots-msg-btn');
+        const dropdownMenu = bubble.querySelector('.msg-dropdown-menu');
+        if (dotsBtn && dropdownMenu) {
+            dotsBtn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                document.querySelectorAll('.msg-dropdown-menu').forEach(m => {
+                    if (m !== dropdownMenu) m.classList.add('hidden');
+                });
+                dropdownMenu.classList.toggle('hidden');
+            });
+
+            const shareBtn = dropdownMenu.querySelector('.share-chat-btn');
+            if (shareBtn) {
+                shareBtn.addEventListener('click', async (e) => {
+                    e.stopPropagation();
+                    dropdownMenu.classList.add('hidden');
+                    const shareUrl = generateShareLink();
+                    const ok = await copyToClipboard(shareUrl);
+                    if (ok) {
+                        showToast('🔗 Share link copied to clipboard!');
+                    }
+                });
+            }
+
+            const copyAllBtn = dropdownMenu.querySelector('.copy-all-btn');
+            if (copyAllBtn) {
+                copyAllBtn.addEventListener('click', async (e) => {
+                    e.stopPropagation();
+                    dropdownMenu.classList.add('hidden');
+                    const formattedChat = getFormattedConversation();
+                    const ok = await copyToClipboard(formattedChat);
+                    if (ok) {
+                        showToast('📋 Entire conversation copied to clipboard!');
+                    }
+                });
+            }
+
+            const pdfBtn = dropdownMenu.querySelector('.pdf-chat-btn');
+            if (pdfBtn) {
+                pdfBtn.addEventListener('click', (e) => {
+                    e.stopPropagation();
+                    dropdownMenu.classList.add('hidden');
+                    window.print();
+                });
+            }
+        }
+
+        const fbToolbar = bubble.querySelector('.feedback-toolbar');
+        if (fbToolbar) {
+            const btnUp = fbToolbar.querySelector('.fb-thumbs-up');
+            const btnDown = fbToolbar.querySelector('.fb-thumbs-down');
+            const btnResolved = fbToolbar.querySelector('.fb-resolved');
+            const toast = bubble.querySelector('.feedback-toast');
+
+            const sendFeedback = async (type) => {
+                btnUp.disabled = true;
+                btnDown.disabled = true;
+                btnResolved.disabled = true;
+
+                if (type === 'thumbs_up') btnUp.classList.add('active-thumbs-up');
+                if (type === 'thumbs_down') btnDown.classList.add('active-thumbs-down');
+                if (type === 'resolved') btnResolved.classList.add('active-resolved');
+
+                try {
+                    const userQuestion = conversationHistory.length >= 2 ? conversationHistory[conversationHistory.length - 2].content : "POS Troubleshooting Query";
+
+                    const res = await fetch('/api/feedback', {
+                        method: 'POST',
+                        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
+                        body: JSON.stringify({
+                            question: userQuestion,
+                            answer: text,
+                            provider: providerUsed || providerSelect.value,
+                            feedback_type: type,
+                            category: categorySelect ? (categorySelect.value || "General") : "General",
+                            trace_id: traceId
+                        })
+                    });
+
+                    if (res.ok) {
+                        if (toast) {
+                            toast.classList.remove('hidden');
+                            if (type === 'resolved') {
+                                toast.innerHTML = '✅ <strong>Confirmed Fix Saved!</strong> Solution indexed into knowledge base for future queries.';
+                                fetchStats();
+                            } else {
+                                toast.innerHTML = '✨ <strong>Thank you!</strong> Your feedback helps improve troubleshooting accuracy.';
+                            }
+                        }
+                    }
+                } catch (err) {
+                    console.warn('Feedback send error', err);
+                }
+            };
+
+            btnUp.addEventListener('click', () => sendFeedback('thumbs_up'));
+            btnDown.addEventListener('click', () => sendFeedback('thumbs_down'));
+            btnResolved.addEventListener('click', () => sendFeedback('resolved'));
+        }
+    }
+
+    function appendMessage(sender, text, citations = [], providerUsed = '', isWebFallback = false, traceId = null) {
+        const msgId = 'msg-' + Date.now();
+        const row = document.createElement('div');
+        row.className = `message-row ${sender}`;
+        row.id = msgId;
+
+        const avatar = document.createElement('div');
+        avatar.className = 'message-avatar';
+        avatar.textContent = sender === 'user' ? 'TECH' : 'AI';
+
+        const bubble = document.createElement('div');
+        bubble.className = 'message-bubble';
+        if (isWebFallback) {
+            bubble.classList.add('web-fallback-bubble');
+        }
+        
+        let htmlContent = '';
+        
+        if (isWebFallback) {
+            htmlContent += `
+                <div style="background: #FFF3CD; color: #856404; padding: 0.5rem; border-radius: 4px; margin-bottom: 0.8rem; border-left: 4px solid #FFEEBA; font-size: 0.9em;">
+                    <strong>🌐 Answer from Web Search — Not verified company documentation.</strong>
+                </div>
+            `;
+        }
+        
+        htmlContent += formatMarkdown(text);
+
         bubble.innerHTML = htmlContent;
         row.appendChild(avatar);
         row.appendChild(bubble);
 
         if (sender === 'assistant') {
-            // Copy Message Button Handler
-            const copyBtn = bubble.querySelector('.copy-msg-btn');
-            if (copyBtn) {
-                copyBtn.addEventListener('click', async () => {
-                    const cleanText = cleanTextForClipboard(text);
-                    const ok = await copyToClipboard(cleanText);
-                    if (ok) {
-                        copyBtn.classList.add('copied');
-                        copyBtn.innerHTML = `
-                            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#10B981" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
-                                <polyline points="20 6 9 17 4 12"></polyline>
-                            </svg>
-                        `;
-                        showToast('✓ Response copied to clipboard!');
-                        setTimeout(() => {
-                            copyBtn.classList.remove('copied');
-                            copyBtn.innerHTML = `
-                                <svg class="copy-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                                    <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
-                                    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
-                                </svg>
-                            `;
-                        }, 2000);
-                    }
-                });
-            }
-
-            // 3-Dots Dropdown Menu Handlers
-            const dotsBtn = bubble.querySelector('.dots-msg-btn');
-            const dropdownMenu = bubble.querySelector('.msg-dropdown-menu');
-            if (dotsBtn && dropdownMenu) {
-                dotsBtn.addEventListener('click', (e) => {
-                    e.stopPropagation();
-                    document.querySelectorAll('.msg-dropdown-menu').forEach(m => {
-                        if (m !== dropdownMenu) m.classList.add('hidden');
-                    });
-                    dropdownMenu.classList.toggle('hidden');
-                });
-
-                const shareBtn = dropdownMenu.querySelector('.share-chat-btn');
-                if (shareBtn) {
-                    shareBtn.addEventListener('click', async (e) => {
-                        e.stopPropagation();
-                        dropdownMenu.classList.add('hidden');
-                        const shareUrl = generateShareLink();
-                        const ok = await copyToClipboard(shareUrl);
-                        if (ok) {
-                            showToast('🔗 Share link copied to clipboard!');
-                        }
-                    });
-                }
-
-                const copyAllBtn = dropdownMenu.querySelector('.copy-all-btn');
-                if (copyAllBtn) {
-                    copyAllBtn.addEventListener('click', async (e) => {
-                        e.stopPropagation();
-                        dropdownMenu.classList.add('hidden');
-                        const formattedChat = getFormattedConversation();
-                        const ok = await copyToClipboard(formattedChat);
-                        if (ok) {
-                            showToast('📋 Entire conversation copied to clipboard!');
-                        }
-                    });
-                }
-
-                const pdfBtn = dropdownMenu.querySelector('.pdf-chat-btn');
-                if (pdfBtn) {
-                    pdfBtn.addEventListener('click', (e) => {
-                        e.stopPropagation();
-                        dropdownMenu.classList.add('hidden');
-                        window.print();
-                    });
-                }
-            }
-
-            const fbToolbar = bubble.querySelector('.feedback-toolbar');
-            if (fbToolbar) {
-                const btnUp = fbToolbar.querySelector('.fb-thumbs-up');
-                const btnDown = fbToolbar.querySelector('.fb-thumbs-down');
-                const btnResolved = fbToolbar.querySelector('.fb-resolved');
-                const toast = bubble.querySelector('.feedback-toast');
-
-                const sendFeedback = async (type) => {
-                    btnUp.disabled = true;
-                    btnDown.disabled = true;
-                    btnResolved.disabled = true;
-
-                    if (type === 'thumbs_up') btnUp.classList.add('active-thumbs-up');
-                    if (type === 'thumbs_down') btnDown.classList.add('active-thumbs-down');
-                    if (type === 'resolved') btnResolved.classList.add('active-resolved');
-
-                    try {
-                        const userQuestion = conversationHistory.length >= 2 ? conversationHistory[conversationHistory.length - 2].content : "POS Troubleshooting Query";
-
-                        const res = await fetch('/api/feedback', {
-                            method: 'POST',
-                            headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
-                            body: JSON.stringify({
-                                question: userQuestion,
-                                answer: text,
-                                provider: providerUsed || providerSelect.value,
-                                feedback_type: type,
-                                category: categorySelect ? (categorySelect.value || "General") : "General"
-                            })
-                        });
-
-                        if (res.ok) {
-                            const resData = await res.json();
-                            if (toast) {
-                                toast.classList.remove('hidden');
-                                if (type === 'resolved') {
-                                    toast.innerHTML = '✅ <strong>Confirmed Fix Saved!</strong> Solution indexed into knowledge base for future queries.';
-                                    fetchStats();
-                                } else {
-                                    toast.innerHTML = '✨ <strong>Thank you!</strong> Your feedback helps improve troubleshooting accuracy.';
-                                }
-                            }
-                        }
-                    } catch (err) {
-                        console.warn('Feedback send error', err);
-                    }
-                };
-
-                btnUp.addEventListener('click', () => sendFeedback('thumbs_up'));
-                btnDown.addEventListener('click', () => sendFeedback('thumbs_down'));
-                btnResolved.addEventListener('click', () => sendFeedback('resolved'));
-            }
+            attachAssistantFooter(bubble, msgId, text, citations, providerUsed, isWebFallback, traceId);
         }
 
         messagesContainer.appendChild(row);
